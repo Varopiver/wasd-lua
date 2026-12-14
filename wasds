@@ -77,38 +77,6 @@ local function nowTime()
     end
     return os.clock and os.clock() or 0
 end
-
-local _netCache = { t = 0, ping = 0, high = false, profile = nil }
-local function netLatencySec()
-    if type(client) == "table" and type(client.latency) == "function" then
-        local ok, v = pcall(client.latency)
-        if ok and finite(v) and v >= 0 then return v end
-    end
-    return 0
-end
-
-local function netProfile()
-    local t = nowTime()
-    if _netCache.profile and (t - (_netCache.t or 0)) < 0.5 then
-        return _netCache.profile
-    end
-    local ping = netLatencySec()
-    local high = ping >= 0.08 -- 80ms+ (covers 90ms)
-    local p = {
-        ping = ping,
-        high = high,
-        -- 90ms-friendly cadences/timeouts (keeps behavior, reduces stale fast decisions)
-        smartScan = high and 0.16 or 0.10,
-        resolverPending = high and 6.0 or 6.0,
-        resolverCleanup = high and 12 or 10,
-        autostopShotWindow = high and 0.75 or 0.45,
-        aiPeekRecheck = high and 0.08 or 0.04,
-        aiPeekLostLimit = high and 3 or 2,
-        aiPeekTick = high and 0.03 or 0.0,
-    }
-    _netCache.t, _netCache.ping, _netCache.high, _netCache.profile = t, ping, high, p
-    return p
-end
 local _cachedHttpFn = false
 local function resolveHttpRequest()
     if _cachedHttpFn ~= false then return _cachedHttpFn end
@@ -345,10 +313,6 @@ local function defaultSettings()
             autoFire = true, autoTargetSel = "Near crosshair",
             autoHeadHc = 25, autoBodyHc = 35,
             autoMinDmg = 40,
-            autoStop = "Off",
-            autoStopSpeed = 6,
-            autoStopInAir = false,
-            autoStopBetweenShots = false,
         },
         aiPeek = {
             enabled = false, key = "None",
@@ -462,11 +426,6 @@ local function sanitizeSettings(raw)
     out.rage.autoMinDmg = math.clamp(roundInt(out.rage.autoMinDmg), 1, 120)
     local autoSel = { ["Near crosshair"] = true, ["Highest damage"] = true, ["Best hitchance"] = true, Cycle = true }
     if not autoSel[out.rage.autoTargetSel] then out.rage.autoTargetSel = "Near crosshair" end
-    local stopModes = { Off = true, ["Full stop"] = true, ["Slow walk"] = true }
-    if not stopModes[out.rage.autoStop] then out.rage.autoStop = "Off" end
-    out.rage.autoStopSpeed = math.clamp(roundInt(out.rage.autoStopSpeed), 1, 30)
-    out.rage.autoStopInAir = out.rage.autoStopInAir == true
-    out.rage.autoStopBetweenShots = out.rage.autoStopBetweenShots == true
     out.aiPeek.enabled = out.aiPeek.enabled == true
     if type(out.aiPeek.key) ~= "string" or out.aiPeek.key == "" then out.aiPeek.key = "None" end
     out.aiPeek.distance = math.clamp(roundInt(out.aiPeek.distance), 3, 22)
@@ -1271,16 +1230,13 @@ do
 
     local function cleanupStates()
         local tNow = nowTime()
-        local net = netProfile()
-        if tNow - lastCleanupAt < net.resolverCleanup then return end
+        if tNow - lastCleanupAt < 10 then return end
         lastCleanupAt = tNow
         for k, st in pairs(Resolver.states) do
             if (tNow - (st.seenAt or 0)) > 60 then Resolver.states[k] = nil end
         end
         for id, shot in pairs(pendingShots) do
-            -- High-ping feedback can arrive later; keep pending shots longer so
-            -- hit/miss learning is not dropped as "unknown".
-            if (tNow - (shot.time or 0)) > net.resolverPending then pendingShots[id] = nil end
+            if (tNow - (shot.time or 0)) > 6 then pendingShots[id] = nil end
         end
     end
 
@@ -1493,7 +1449,6 @@ do
         dtPct = 0, dtCharge = 0, dtCharged = false, dtActive = false,
         dtShifting = false, dtFlush = false, choke = 0, speed = 0,
         bestHb = "-", predDmg = 0, hc = 0, wallbang = false, walls = 0,
-        autostop = "Off", autostopActive = false,
     }
 
     local autoApplied, autoSig, autoCfgSig, autoMinApplied, autoMinChest, autoMinPelvis = false, nil, nil, nil, nil, nil
@@ -1501,74 +1456,6 @@ do
     local bestCandidate, bestHbStreak, bestHbStable, lastSmartKey = nil, 0, nil, nil
     local nextSmartAt = 0
     local SMART_HITBOXES = {"head", "chest", "pelvis"}
-    local autoStopLastShotAt = 0
-    local autoStopHeld = false
-
-    local function aiPeekBusy()
-        return type(AIPeek) == "table" and type(AIPeek.isActive) == "function" and AIPeek.isActive() == true
-    end
-
-    local function localSpeed()
-        if type(movement) == "table" and type(movement.get_speed) == "function" then
-            local okS, sp = pcall(movement.get_speed)
-            if okS and finite(sp) then return sp end
-        end
-        local s = tonumber(RageCtrl.state.speed) or 0
-        return s
-    end
-
-    local function localInAir()
-        if type(movement) == "table" and type(movement.is_grounded) == "function" then
-            local okG, g = pcall(movement.is_grounded)
-            if okG then return not (g == true) end
-        end
-        return false
-    end
-
-    local function shouldAutoStop(cfg)
-        if not (cfg and cfg.enabled and cfg.autoStop and cfg.autoStop ~= "Off") then return false, "Off" end
-        if aiPeekBusy() then return false, "AIPeek" end
-        if cfg.autoStopInAir ~= true and localInAir() then return false, "Air" end
-        local hasTarget = type(rage) == "table" and type(rage.get_target) == "function" and pcall1(rage.get_target) ~= nil
-        if not hasTarget then return false, "NoTarget" end
-        local net = netProfile()
-        if cfg.autoStopBetweenShots then
-            local dt = nowTime() - (autoStopLastShotAt or 0)
-            if dt > net.autostopShotWindow then return false, "Idle" end
-        end
-        local sp = localSpeed()
-        if cfg.autoStop == "Slow walk" then
-            local lim = math.max(1, tonumber(cfg.autoStopSpeed) or 6)
-            if sp <= lim then return false, "Slow" end
-            return true, "Slow walk"
-        end
-        if sp <= 1.5 then return false, "Still" end
-        return true, "Full stop"
-    end
-
-    local function applyAutoStop(cfg)
-        local want, reason = shouldAutoStop(cfg)
-        RageCtrl.state.autostop = reason or "Off"
-        RageCtrl.state.autostopActive = want == true
-        if want then
-            -- Best-effort: release virtual movement keys. Works with InputSim-driven
-            -- movement (AI Peek style) and on executors where virtual input overrides.
-            -- Physical-key override depends on executor/input stack.
-            -- Avoid spamming virtual input every tick (important on high ping/load).
-            if not autoStopHeld and type(InputSim) == "table" and type(InputSim.release) == "function" then
-                pcall(InputSim.release)
-            end
-            autoStopHeld = true
-        else
-            -- Do not spam releases while user is moving normally.
-            autoStopHeld = false
-        end
-    end
-
-    function RageCtrl.noteShot()
-        autoStopLastShotAt = nowTime()
-    end
-
     local function setHitboxHc(hb, v)
         if type(rage) == "table" and type(rage.override_hitbox_hitchance) == "function" then
             pcall(rage.override_hitbox_hitchance, hb, v)
@@ -1899,9 +1786,6 @@ do
     function RageCtrl.stop()
         clearAutoFire()
         autoSig = nil
-        autoStopHeld = false
-        RageCtrl.state.autostop = "Off"
-        RageCtrl.state.autostopActive = false
     end
 
     function RageCtrl.tick()
@@ -1930,11 +1814,8 @@ do
         local cfg = Settings.rage
         if not cfg.enabled then
             if autoSig ~= nil or autoApplied or smartHbApplied ~= nil then clearAutoFire() end
-            applyAutoStop(nil)
             return
         end
-
-        applyAutoStop(cfg)
 
         if cfg.autoFire then
             local cfgSig = string.format("%d|%d|%d|%s", roundInt(cfg.autoMinDmg), roundInt(cfg.autoHeadHc), roundInt(cfg.autoBodyHc), tostring(cfg.autoTargetSel))
@@ -1946,8 +1827,7 @@ do
                 pcall(rage.override_target_selection, cfg.autoTargetSel)
             end
             if tNow >= nextSmartAt then
-                local net = netProfile()
-                nextSmartAt = tNow + net.smartScan
+                nextSmartAt = tNow + 0.1
                 local t = type(rage) == "table" and pcall1(rage.get_target) or nil
                 if t then
                     applySmartAutofire(cfg, t)
@@ -2865,9 +2745,6 @@ do
                 tags[#tags + 1] = RageCtrl.state.dtPct >= 99 and "DT" or ("DT:" .. tostring(RageCtrl.state.dtPct) .. "%")
             end
             if RageCtrl.state.choke > 0 then tags[#tags + 1] = "CHK:" .. tostring(RageCtrl.state.choke) end
-            if RageCtrl.state.autostopActive then tags[#tags + 1] = "STOP" end
-            local pms = roundInt(netLatencySec() * 1000)
-            if pms > 0 then tags[#tags + 1] = tostring(pms) .. "ms" end
             if AntiAim.lastFreeSide then tags[#tags + 1] = "FS:" .. (AntiAim.lastFreeSide == "Left" and "L" or "R") end
             if #tags > 0 then
                 local metaCol = AntiAim.lastAirFreeze and Color3.fromRGB(85, 225, 255)
@@ -4177,8 +4054,7 @@ do
                 end
             end
             if held and not st.fired and not stopNow and st.targetPlr and now >= st.nextOutCheck then
-                local net = netProfile()
-                st.nextOutCheck = now + net.aiPeekRecheck
+                st.nextOutCheck = now + 0.04
                 local head = hbPos(st.targetPlr, "head")
                 if not head then
                     st.lostTargetCount = st.lostTargetCount + 1
@@ -4189,12 +4065,7 @@ do
                     local hp = healthOf(st.targetPlr)
                     local lat = type(client) == "table" and pcall1(client.latency) or nil
                     local mag = flat(st.dest - pos).Magnitude
-                    local ping = (finite(lat) and lat or 0.04)
-                    -- On 90ms+ give prediction slightly more lead so the checked shot
-                    -- point matches where the target will actually be when the packet lands.
-                    local leadBase = math.clamp(mag / 20 + (ping * 0.5) + 0.03, 0.05, 0.24)
-                    local leadHi   = math.clamp(mag / 18 + (ping * 0.65) + 0.05, 0.08, 0.32)
-                    local lead = Settings.aiPeek.predictMove and (ping >= 0.08 and leadHi or leadBase) or 0
+                    local lead = Settings.aiPeek.predictMove and math.clamp(mag / 20 + ((finite(lat) and lat or 0.04) * 0.5) + 0.03, 0.05, 0.24) or 0
                     local outFilter = st.outCharFilter or collectChars()
                     st.outCharFilter = outFilter
                     local shift = lead > 0 and doNew2(head, tvel, lead, outFilter) or Vector3.new(0, 0, 0)
@@ -4225,8 +4096,7 @@ do
                         st.lostTargetCount = st.lostTargetCount + 1
                     end
                 end
-                local netLost = netProfile()
-                if st.lostTargetCount >= netLost.aiPeekLostLimit then stopNow = true end
+                if st.lostTargetCount >= 2 then stopNow = true end
             end
             if not st.arrivedAt then
                 if flat(vel).Magnitude < 1.2 and flat(st.dest - pos).Magnitude > 0.9 then
@@ -4301,9 +4171,6 @@ do
             st.fired = true
         end
     end
-    function AIPeek.isActive()
-        return st and st.phase ~= "idle"
-    end
     function AIPeek.paint()
         local cfg = Settings.aiPeek
         if not cfg.enabled then return end
@@ -4331,23 +4198,14 @@ do
         resetPhase()
         st.wasHeld = false
     end
-    local lastTickAt = 0
     function AIPeek.tick()
         if not alive then return end
         local cfg = Settings.aiPeek
         if not cfg.enabled then
             if st.phase ~= "idle" then resetPhase() end
             st.wasHeld = false
-            lastTickAt = 0
             return
         end
-        local tNow = nowTime()
-        local net = netProfile()
-        -- On 90ms+, skip redundant micro-ticks (AI Peek is stateful and already uses
-        -- its own delays/deadlines; this cuts work without changing outcomes much).
-        local minDt = net.aiPeekTick or (net.high and 0.03 or 0.0)
-        if minDt > 0 and (tNow - lastTickAt) < minDt then return end
-        lastTickAt = tNow
         local ok, err = pcall(tickInner, cfg)
         if not ok then
             resetPhase()
@@ -4591,8 +4449,6 @@ do
         ["Enable Rage Extra"] = "Включить Rage Extra",
         ["Smart Autofire"] = "Умный автофаер", ["Autofire head HC"] = "Хитшанс головы (автофаер)",
         ["Autofire min dmg"] = "Мин. урон (автофаер)", ["Fix Double Tap"] = "Фикс Double Tap",
-        ["Autostop"] = "Автостоп", ["Autostop speed"] = "Скорость автостопа",
-        ["Autostop in air"] = "Автостоп в воздухе", ["Only between shots"] = "Только между выстрелами",
         ["AI Peek"] = "AI Peek", ["Enable AI Peek"] = "Включить AI Peek",
         ["Peek bind"] = "Клавиша пика", ["Max peek distance"] = "Макс. дистанция пика",
         ["Scan step"] = "Шаг сканирования", ["Peek min damage"] = "Мин. урон пика",
@@ -5206,13 +5062,6 @@ do
             Settings.rage.dtFix = v
             if v then RageCtrl.requestDtCheck() end
         end))
-        W.rgStop = regLoc(sR.dropdown(T("Autostop"), {"Off","Full stop","Slow walk"}, Settings.rage.autoStop, function(v)
-            Settings.rage.autoStop = v; syncRageVis()
-        end))
-        W.rgStopSpd = regLoc(sR.slider(T("Autostop speed"), 1, 30, Settings.rage.autoStopSpeed, "", function(v) Settings.rage.autoStopSpeed = v end))
-        W.rgStopAir = regLoc(sR.toggle(T("Autostop in air"), Settings.rage.autoStopInAir, function(v) Settings.rage.autoStopInAir = v end))
-        W.rgStopShot = regLoc(sR.toggle(T("Only between shots"), Settings.rage.autoStopBetweenShots, function(v) Settings.rage.autoStopBetweenShots = v end))
-        W.rgStopLbl = sR.label("Autostop: Off")
     end
 
     do
@@ -5678,12 +5527,6 @@ do
         local on = r.enabled == true
         W.rgAuto.setVisible(on); W.rgAutoHc.setVisible(on and r.autoFire)
         W.rgAutoDmg.setVisible(on and r.autoFire); W.rgDtFix.setVisible(on)
-        local stopOn = on and r.autoStop ~= "Off"
-        W.rgStop.setVisible(on)
-        W.rgStopSpd.setVisible(stopOn and r.autoStop == "Slow walk")
-        W.rgStopAir.setVisible(stopOn)
-        W.rgStopShot.setVisible(stopOn)
-        W.rgStopLbl.setVisible(on)
 
         local ap = Settings.aiPeek
         local apOn = ap.enabled == true
@@ -5710,8 +5553,6 @@ do
         W.rgEn.set(rg.enabled, true)
         W.rgAuto.set(rg.autoFire, true); W.rgAutoHc.set(rg.autoHeadHc, true)
         W.rgAutoDmg.set(rg.autoMinDmg, true); W.rgDtFix.set(rg.dtFix, true)
-        W.rgStop.set(rg.autoStop, true); W.rgStopSpd.set(rg.autoStopSpeed, true)
-        W.rgStopAir.set(rg.autoStopInAir, true); W.rgStopShot.set(rg.autoStopBetweenShots, true)
 
         local ap = Settings.aiPeek
         W.apEn.set(ap.enabled, true); W.apKey.set(ap.key, true)
@@ -5833,7 +5674,6 @@ do
         pcall(Visuals.onFire, e)
         pcall(Resolver.onFire, e)
         pcall(AIPeek.onFire)
-        pcall(RageCtrl.noteShot)
     end)
     client.set_event_callback("aim_hit", function(e, hb, dmg)
         if not alive then return end
@@ -5875,7 +5715,6 @@ do
                 W.ndStatus.set(Nade.statusText())
                 W.camStatus.set(CamCtl.statusText())
                 W.camDebug.set(CamCtl.debugText())
-                W.rgStopLbl.set("Autostop: " .. tostring(RageCtrl.state.autostop or "Off") .. (RageCtrl.state.autostopActive and " [ACTIVE]" or ""))
                 W.cCloud.set(ConfigMgr.cloudStatus)
             end)
             if type(Window.SetWindowTitle) == "function" then
